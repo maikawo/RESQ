@@ -1,0 +1,382 @@
+import * as React from "react";
+import { StyleSheet, View, StatusBar, Text, TouchableOpacity, Dimensions } from "react-native";
+import { SafeAreaView } from "react-native-safe-area-context";
+import { CameraView, useCameraPermissions, useMicrophonePermissions } from "expo-camera";
+import { useRouter } from "expo-router";
+import { Gesture, GestureDetector, GestureHandlerRootView } from 'react-native-gesture-handler';
+import Animated, { useAnimatedStyle, useSharedValue, withTiming, runOnJS, withSequence } from "react-native-reanimated";
+import { Ionicons } from '@expo/vector-icons';
+
+import { BRAND } from '../../constants/theme';
+
+const { width } = Dimensions.get('window');
+const MARGIN_H = 16;
+// 4:3 Aspect Ratio
+const CAMERA_WIDTH = width - (MARGIN_H * 2);
+const CAMERA_HEIGHT = CAMERA_WIDTH * 1.33; 
+
+// 🟢 UI CONSTANTS (Matched to your Reference)
+const ICON_BTN_SIZE = 50;
+const ICON_SIZE = 22;
+const SHUTTER_OUTER_SIZE = 82;
+const SHUTTER_INNER_SIZE = 66;
+
+const formatTime = (seconds: number) => {
+    const mins = Math.floor(seconds / 60);
+    const secs = seconds % 60;
+    return `${mins}:${secs < 10 ? '0' : ''}${secs}`;
+};
+
+export default function TabCameraScreen() {
+    const router = useRouter();
+    
+    // Permissions
+    const [cameraPermission, requestCameraPermission] = useCameraPermissions();
+    const [microphonePermission, requestMicrophonePermissions] = useMicrophonePermissions();
+    
+    // Refs & State
+    const cameraRef = React.useRef<CameraView>(null);
+    const [mode, setMode] = React.useState<"picture" | "video">("picture");
+    const [facing, setFacing] = React.useState<"back" | "front">("back");
+    const [flash, setFlash] = React.useState<"off" | "on">("off");
+    const [torch, setTorch] = React.useState<boolean>(false);
+    const [zoom, setZoom] = React.useState(0);
+    const [micOn, setMicOn] = React.useState(true);
+    const [isRecording, setIsRecording] = React.useState(false);
+    const [duration, setDuration] = React.useState(0);
+    const [isModeSwitching, setIsModeSwitching] = React.useState(false);
+
+    // Animations
+    const zoomShared = useSharedValue(0);
+    const startZoom = useSharedValue(0);
+    const innerScale = useSharedValue(1);
+    const innerRadius = useSharedValue(SHUTTER_INNER_SIZE / 2);
+
+    const timerRef = React.useRef<ReturnType<typeof setInterval> | null>(null);
+    const isRecordingRef = React.useRef(false);
+
+    // Zoom Logic
+    const updateZoom = (val: number) => {
+        const clamped = Math.min(Math.max(val, 0), 1);
+        setZoom(clamped);
+        zoomShared.value = clamped;
+    };
+
+    // Recording Logic
+    const cleanupRecordingState = React.useCallback(() => {
+        setIsRecording(false);
+        isRecordingRef.current = false;
+        setIsModeSwitching(false);
+        if (timerRef.current) {
+            clearInterval(timerRef.current);
+            timerRef.current = null;
+        }
+    }, []);
+
+    const actuallyRecord = React.useCallback(async () => {
+        if (!cameraRef.current) return;
+        isRecordingRef.current = true;
+        setIsRecording(true);
+        setDuration(0);
+        timerRef.current = setInterval(() => setDuration(p => p + 1), 1000);
+
+        innerScale.value = withTiming(0.55, { duration: 300 });
+        innerRadius.value = withTiming(8, { duration: 300 });
+
+        try {
+            const video = await cameraRef.current.recordAsync({ maxDuration: 60 });
+            if (video?.uri) {
+                router.push({ 
+                    pathname: "/(tabs)/preview", 
+                    params: { media: video.uri, type: "video" } 
+                });
+            }
+            cleanupRecordingState();
+        } catch (e) {
+            console.error("Video failed", e);
+            cleanupRecordingState();
+        }
+    }, []);
+
+    React.useEffect(() => {
+        if (mode === 'video' && isModeSwitching && !isRecordingRef.current) {
+            const t = setTimeout(() => actuallyRecord(), 50);
+            return () => clearTimeout(t);
+        }
+    }, [mode, isModeSwitching]);
+
+    // Picture Logic
+    const takePicture = React.useCallback(async () => {
+        if (isRecording) return;
+        innerScale.value = withSequence(withTiming(0.85, { duration: 50 }), withTiming(1, { duration: 50 }));
+        
+        if (cameraRef.current) {
+            try {
+                const photo = await cameraRef.current.takePictureAsync({ quality: 0.7 });
+                if (photo?.uri) {
+                    router.push({ 
+                        pathname: "/(tabs)/preview", 
+                        params: { media: photo.uri, type: "photo" } 
+                    });
+                }
+            } catch (e) { console.error("Photo failed", e); }
+        }
+    }, [isRecording]);
+
+    // Gestures
+    const startRecordingSequence = React.useCallback(() => {
+        if (!microphonePermission?.granted) return;
+        setMode("video");
+        setIsModeSwitching(true);
+    }, [microphonePermission]);
+
+    const stopRecordingSequence = React.useCallback(() => {
+        innerScale.value = withTiming(1, { duration: 300 });
+        innerRadius.value = withTiming(SHUTTER_INNER_SIZE / 2, { duration: 300 });
+        if (isRecordingRef.current) cameraRef.current?.stopRecording();
+    }, []);
+
+    const tap = Gesture.Tap().maxDuration(200).onEnd(() => runOnJS(takePicture)());
+    const longPress = Gesture.LongPress().minDuration(300)
+        .onStart(() => runOnJS(startRecordingSequence)())
+        .onFinalize(() => runOnJS(stopRecordingSequence)());
+    const pinch = Gesture.Pinch()
+        .onStart(() => { startZoom.value = zoomShared.value; })
+        .onUpdate((e) => {
+            const delta = (e.scale - 1) * 0.5;
+            const next = Math.min(Math.max(startZoom.value + delta, 0), 1);
+            runOnJS(updateZoom)(next);
+        });
+
+    const animatedInnerStyle = useAnimatedStyle(() => ({
+        transform: [{ scale: innerScale.value }],
+        borderRadius: innerRadius.value,
+    }));
+
+    if (!cameraPermission?.granted || !microphonePermission?.granted) {
+        return (
+            <View style={styles.loadingContainer}>
+                <View style={styles.permissionCard}>
+                    <Ionicons name="camera-outline" size={42} color={BRAND.red} />
+                    <Text style={styles.permissionTitle}>Camera Required</Text>
+                    <Text style={styles.permissionText}>Access needed for reports.</Text>
+                    <TouchableOpacity 
+                        style={styles.permissionBtn}
+                        onPress={() => { requestCameraPermission(); requestMicrophonePermissions(); }}
+                    >
+                        <Text style={styles.permissionBtnText}>Grant Access</Text>
+                    </TouchableOpacity>
+                </View>
+            </View>
+        );
+    }
+
+    return (
+        <GestureHandlerRootView style={{ flex: 1 }}>
+            <StatusBar barStyle="dark-content" backgroundColor={BRAND.white} />
+            <SafeAreaView style={styles.container} edges={['top']}>
+                
+                {/* Header Spacer */}
+                <View style={styles.header} />
+
+                {/* Camera View */}
+                <GestureDetector gesture={Gesture.Race(pinch, tap, longPress)}>
+                    <View style={styles.cameraContainer}>
+                        <CameraView
+                            ref={cameraRef}
+                            style={styles.camera}
+                            facing={facing}
+                            flash={flash}
+                            enableTorch={torch}
+                            mode={mode}
+                            zoom={zoom}
+                            mute={!micOn}
+                        >
+                            {isRecording && (
+                                <View style={styles.recordingBadge}>
+                                    <View style={styles.recordingDot} />
+                                    <Text style={styles.recordingText}>{formatTime(duration)}</Text>
+                                </View>
+                            )}
+                            
+                            <View style={styles.zoomRow}>
+                                {[0, 0.5, 1].map((z) => (
+                                    <TouchableOpacity 
+                                        key={z} 
+                                        style={[styles.zoomPill, zoom === z && styles.zoomPillActive]} 
+                                        onPress={() => updateZoom(z)}
+                                    >
+                                        <Text style={[styles.zoomText, zoom === z && styles.zoomTextActive]}>
+                                            {z === 0 ? '1' : z === 0.5 ? '2' : '3'}{zoom === z && '×'}
+                                        </Text>
+                                    </TouchableOpacity>
+                                ))}
+                            </View>
+                        </CameraView>
+                    </View>
+                </GestureDetector>
+
+                {/* Controls */}
+                <View style={styles.controlsSection}>
+                    
+                    {/* Secondary Actions */}
+                    <View style={styles.controlsRow}>
+                        <TouchableOpacity style={[styles.iconBtn, torch && styles.iconBtnActive]} onPress={() => setTorch(!torch)}>
+                            <Ionicons name={torch ? "flashlight" : "flashlight-outline"} size={ICON_SIZE} color={torch ? BRAND.dark : BRAND.subtle} />
+                        </TouchableOpacity>
+                        
+                        <TouchableOpacity style={[styles.iconBtn, flash === "on" && styles.iconBtnActive]} onPress={() => setFlash(flash === "on" ? "off" : "on")}>
+                            <Ionicons name={flash === "on" ? "flash" : "flash-off"} size={ICON_SIZE} color={flash === "on" ? BRAND.dark : BRAND.subtle} />
+                        </TouchableOpacity>
+
+                        <TouchableOpacity style={styles.iconBtn} onPress={() => setFacing(facing === "back" ? "front" : "back")}>
+                            <Ionicons name="camera-reverse-outline" size={ICON_SIZE} color={BRAND.subtle} />
+                        </TouchableOpacity>
+
+                        <TouchableOpacity style={[styles.iconBtn, micOn && styles.iconBtnMicActive]} onPress={() => setMicOn(!micOn)}>
+                            <Ionicons name={micOn ? "mic" : "mic-off"} size={ICON_SIZE} color={micOn ? BRAND.white : BRAND.subtle} />
+                        </TouchableOpacity>
+                    </View>
+
+                    {/* Shutter */}
+                    <View style={styles.shutterArea}>
+                        <GestureDetector gesture={Gesture.Race(longPress, tap)}>
+                            <View style={[styles.shutterOuter, isRecording && { elevation: 0, shadowOpacity: 0 }]}>
+                                <Animated.View style={[styles.shutterInner, animatedInnerStyle]} />
+                            </View>
+                        </GestureDetector>
+                        <Text style={styles.hintText}>
+                            {isRecording ? 'Recording...' : 'Tap for photo • Hold for video'}
+                        </Text>
+                    </View>
+                </View>
+
+            </SafeAreaView>
+        </GestureHandlerRootView>
+    );
+}
+
+const styles = StyleSheet.create({
+    container: { 
+        flex: 1, 
+        backgroundColor: BRAND.white,
+    },
+    
+    // Header
+    header: {
+        height: 50, 
+        marginBottom: 8,
+    },
+    
+    // Camera
+    cameraContainer: { 
+        width: CAMERA_WIDTH, 
+        height: CAMERA_HEIGHT, 
+        alignSelf: 'center',
+        borderRadius: 24, 
+        overflow: "hidden", 
+        backgroundColor: "black",
+        shadowColor: "#000",
+        shadowOffset: { width: 0, height: 10 },
+        shadowOpacity: 0.15,
+        shadowRadius: 20,
+        elevation: 8,
+    },
+    camera: { flex: 1 },
+    
+    // Overlays
+    recordingBadge: { 
+        position: 'absolute', 
+        top: 20, 
+        left: 20, 
+        flexDirection: "row", 
+        alignItems: "center", 
+        backgroundColor: 'rgba(255, 59, 48, 0.95)', 
+        paddingHorizontal: 12, 
+        paddingVertical: 7, 
+        borderRadius: 20, 
+        gap: 6,
+        shadowColor: "#000",
+        shadowOffset: { width: 0, height: 2 },
+        shadowOpacity: 0.2,
+        shadowRadius: 4,
+        elevation: 3,
+    },
+    recordingDot: { width: 6, height: 6, borderRadius: 3, backgroundColor: 'white' },
+    recordingText: { color: 'white', fontSize: 14, fontWeight: '700', letterSpacing: 0.2 },
+    
+    zoomRow: { 
+        position: 'absolute', 
+        bottom: 20, 
+        alignSelf: 'center', 
+        flexDirection: 'row', 
+        backgroundColor: 'rgba(0, 0, 0, 0.6)', 
+        borderRadius: 25, 
+        padding: 4, 
+        gap: 4 
+    },
+    zoomPill: { paddingHorizontal: 16, paddingVertical: 7, borderRadius: 20, minWidth: 46, alignItems: 'center', justifyContent: 'center' },
+    zoomPillActive: { backgroundColor: BRAND.yellow },
+    zoomText: { color: 'white', fontWeight: '600', fontSize: 13, letterSpacing: -0.2 },
+    zoomTextActive: { color: BRAND.dark, fontWeight: '700' },
+
+    // Controls Section
+    controlsSection: {
+        flex: 1, 
+        justifyContent: 'space-evenly', 
+        paddingBottom: 10,
+    },
+    controlsRow: { 
+        flexDirection: "row", 
+        justifyContent: "center", 
+        gap: 20, // 🟢 MATCHED: Same gap as reference
+        alignItems: "center",
+    },
+    
+    // 🟢 MATCHED: Professional UI Specs from Reference
+    iconBtn: { 
+        width: ICON_BTN_SIZE, 
+        height: ICON_BTN_SIZE, 
+        borderRadius: ICON_BTN_SIZE / 2, 
+        backgroundColor: BRAND.light, 
+        justifyContent: "center", 
+        alignItems: "center",
+        shadowColor: "#000",
+        shadowOffset: { width: 0, height: 2 },
+        shadowOpacity: 0.08,
+        shadowRadius: 4,
+        elevation: 2,
+    },
+    iconBtnActive: { backgroundColor: BRAND.yellow },
+    iconBtnMicActive: { backgroundColor: BRAND.red },
+    
+    shutterArea: { 
+        alignItems: "center", 
+        gap: 14, // 🟢 MATCHED: Same gap as reference
+    },
+    shutterOuter: { 
+        width: SHUTTER_OUTER_SIZE, 
+        height: SHUTTER_OUTER_SIZE, 
+        borderRadius: SHUTTER_OUTER_SIZE / 2, 
+        borderWidth: 5, 
+        borderColor: BRAND.red, 
+        justifyContent: "center", 
+        alignItems: "center",
+    },
+    shutterInner: { 
+        width: SHUTTER_INNER_SIZE, 
+        height: SHUTTER_INNER_SIZE, 
+        backgroundColor: BRAND.red, 
+        borderRadius: SHUTTER_INNER_SIZE / 2 
+    },
+    
+    hintText: { fontSize: 13, fontWeight: '600', color: BRAND.subtle, letterSpacing: -0.1 },
+
+    // Permissions
+    loadingContainer: { flex: 1, justifyContent: 'center', alignItems: 'center', backgroundColor: BRAND.white, padding: 24 },
+    permissionCard: { alignItems: 'center', backgroundColor: BRAND.white, padding: 32, borderRadius: 20, elevation: 4 },
+    permissionTitle: { fontSize: 20, fontWeight: '700', color: BRAND.dark, marginBottom: 12 },
+    permissionText: { fontSize: 15, color: BRAND.subtle, textAlign: 'center', marginBottom: 20 },
+    permissionBtn: { backgroundColor: BRAND.red, paddingHorizontal: 32, paddingVertical: 15, borderRadius: 12 },
+    permissionBtnText: { color: BRAND.white, fontSize: 16, fontWeight: '600' },
+});
